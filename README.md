@@ -1,56 +1,162 @@
-# Fee Splitter Token Transfer Challenge
+# Fee Splitter Token Transfer
 
-## Overview
+An Anchor program (v0.30.1) that wraps SPL token transfers with automatic 1% fee collection into a PDA-controlled vault. Fees are distributed via a pull-based claim pattern where each recipient independently calls `claim_fees` to withdraw their accumulated share (50/30/20).
 
-Build an Anchor program that wraps standard SPL token transfers with an automatic fee mechanism. When users transfer tokens through your program, **1% of the transfer amount** is collected into a **program-controlled vault**. Accumulated fees can later be distributed across **three predefined recipient addresses** using a separate instruction.
+## Architecture
 
----
+```
+                     +------------------+
+                     |  fee_splitter    |
+                     |   (program)      |
+                     +--------+---------+
+                              |
+        +----------+----------+----------+----------+
+        |          |          |          |          |
+   +----v----+ +---v-----+ +-v--------+ +-v--------+
+   |FeeConfig| | Vault   | | Vault    | | Vault    |
+   |(data)   | | Auth    | | Token    | | State    |
+   |["fee_   | | (PDA)   | | Acct(s)  | | (per     |
+   | config"]| |["vault_ | |["vault", | |  mint)   |
+   |         | | auth"]  | | <mint>]  | |["vault_  |
+   |admin    | |         | |          | | state",  |
+   |recip 1  | |signs    | |auth =   | | <mint>]  |
+   |recip 2  | |CPIs for | |vault    | |          |
+   |recip 3  | |vault    | |auth PDA | |total_    |
+   |bump     | |xfers    | |         | |collected |
+   +---------+ +---------+ |per mint | |claimed_1 |
+                            +---------+ |claimed_2 |
+                                        |claimed_3 |
+                                        +----------+
+```
 
-## Requirements
+### PDA Seeds
 
-| # | Requirement | Details |
-|---|-------------|---------|
-| 1 | Wrapped transfers | Transfers must be routed through your program (not direct SPL token transfers). |
-| 2 | Fee collection | Deduct **1%** from each transfer amount and collect it into a vault. |
-| 3 | Program-controlled vault | The vault must be an SPL token account controlled by a **program-derived PDA authority**. |
-| 4 | Mint-agnostic design | The program must work with **any SPL token mint**. |
-| 5 | Fee distribution | Provide a mechanism to distribute accumulated vault funds to **three recipient addresses** using a **50% / 30% / 20%** split. |
-| 6 | Recipient configuration | Recipient addresses may be hardcoded or configured at initialization, but must be deterministic and validated. |
-| 7 | Safety & validation | Properly validate token accounts, mints, authorities, and signer requirements. |
-| 8 | Edge cases | Define and handle rounding, small transfer amounts, empty vaults, and insufficient balances gracefully. |
-| 9 | Tests | Include minimal tests demonstrating successful fee collection and fee distribution. |
-|10 | Documentation | Provide a short README explaining the account architecture, PDA design, and key tradeoffs (a simple ASCII diagram is sufficient). |
+| Account | Seeds | Purpose |
+|---------|-------|---------|
+| FeeConfig | `["fee_config"]` | Stores admin, 3 recipients, vault authority bump (137 bytes) |
+| Vault Authority | `["vault_authority"]` | Never initialized; exists only as signer for vault CPI transfers |
+| Vault Token Account | `["vault", <mint>]` | Per-mint SPL token account holding collected fees, authority = vault authority PDA |
+| VaultState | `["vault_state", <mint>]` | Per-mint accumulator tracking `total_collected` and per-recipient `claimed` amounts (40 bytes) |
 
----
+## Instructions
 
-## Evaluation Rubric
+### `initialize(recipient_1, recipient_2, recipient_3)`
 
-| Area | Weight |
-|------|--------|
-| Core correctness (transfer, fee collection, distribution) | 40% |
-| PDA & account architecture (vault authority, seed design, clarity) | 25% |
-| Safety & validation (account checks, authority rules, invariants) | 20% |
-| Tests & edge case handling | 10% |
-| Documentation clarity | 5% |
+Creates the FeeConfig PDA with three distinct, non-default recipient pubkeys. Stores the vault authority bump for later CPI signing. Admin pays for account creation. Can only be called once (PDA is unique).
 
----
+### `transfer_with_fee(amount)`
 
-## Submission Instructions
+1. Calculates fee: `amount * 100 / 10_000` (1%, floor division)
+2. Transfers `amount - fee` from sender to recipient via `transfer_checked` CPI
+3. Transfers `fee` from sender to vault via `transfer_checked` CPI
+4. Increments `VaultState.total_collected += fee`
 
-1. Fork this repository.
-2. Implement your solution on a feature branch.
-3. Open a pull request against the `main` branch.
-4. Include a brief PR description summarizing:
-   - your approach
-   - any assumptions or tradeoffs
-   - anything you did not have time to complete
+If fee rounds to 0 (amounts < 100 base units), the full amount goes to the recipient with no fee CPI or state update. Vault token account and VaultState are created via `init_if_needed` on first use per mint.
 
-By submitting a pull request, you agree that the code may be reviewed for evaluation purposes only.
+### `claim_fees()`
 
----
+Pull-based withdrawal for configured recipients:
 
-## Deliverables
+1. Caller must be one of the 3 configured recipients (signer check)
+2. Calculates owed: `total_collected * share% / 100 - already_claimed`
+3. Recipient 1 gets any remainder from floor division rounding
+4. Transfers owed amount from vault via PDA-signed CPI
+5. Updates `VaultState.claimed_X += owed`
 
-- Anchor program source code
-- Test file(s)
-- README with architecture explanation
+## Fee Math
+
+```
+Transfer 10,000 tokens:
+  fee = 10000 * 100 / 10000 = 100
+  net = 10000 - 100 = 9900
+  -> recipient gets 9900, vault gets 100
+
+Claim from vault with total_collected = 300:
+  R1: 300 * 50 / 100 = 150
+  R2: 300 * 30 / 100 = 90
+  R3: 300 * 20 / 100 = 60
+```
+
+### Remainder Handling
+
+When `total_collected` isn't evenly divisible:
+
+```
+total_collected = 7:
+  R1 base = floor(7 * 50 / 100) = 3
+  R2      = floor(7 * 30 / 100) = 2
+  R3      = floor(7 * 20 / 100) = 1
+  remainder = 7 - 3 - 2 - 1 = 1
+  R1 total = 3 + 1 = 4
+```
+
+## Edge Cases
+
+| Scenario | Behavior |
+|----------|----------|
+| amount = 0 | Rejected: `ZeroAmount` |
+| amount < 100 (fee = 0) | Full amount to recipient, no fee, no state update |
+| amount = 100 (fee = 1) | Minimum amount where fee applies |
+| Large amount overflow | `checked_mul`/`checked_div` protect |
+| Claim with 0 owed | Rejected: `NothingToClaim` |
+| Claim by non-recipient | Rejected: `UnauthorizedRecipient` |
+| Duplicate recipients at init | Rejected: `DuplicateRecipients` |
+| Default pubkey recipient | Rejected: `InvalidRecipient` |
+| Partial claims over time | Accumulator correctly tracks incremental claims |
+| Multiple mints | Separate vault + vault_state per mint, claims independent |
+
+## Design Decisions
+
+1. **Pull-based claims** over push distribution -- more resilient, each recipient independent, standard security pattern
+2. **Accumulator pattern** -- `VaultState` tracks `total_collected` and per-recipient `claimed` amounts for correct incremental claims
+3. **Config account** over hardcoded recipients -- enables testing with arbitrary wallets
+4. **`init_if_needed`** for vault accounts -- auto-creates on first transfer per mint, no separate setup tx needed
+5. **Single vault authority PDA** for all mints -- simpler than per-mint authorities
+6. **Floor rounding** on fees -- user-friendly, no fee for micro-transfers
+7. **`transfer_checked`** over `transfer` -- safer, validates decimals, Token-2022 compatible
+8. **Two direct sender CPIs** -- sender transfers net + fee directly (cheaper than vault-mediated routing)
+9. **PDA token accounts** (not ATAs) for vault -- allows program-derived seeds `["vault", <mint>]`
+10. **Boxed accounts** in TransferWithFee -- prevents SBF stack overflow from large `try_accounts` frame
+
+## Project Structure
+
+```
+loadout-challenge/
+  Anchor.toml
+  Cargo.toml
+  package.json
+  tsconfig.json
+  programs/fee-splitter/
+    Cargo.toml
+    Xargo.toml
+    src/
+      lib.rs              # Program entrypoint, instruction dispatch
+      state.rs            # FeeConfig + VaultState account definitions
+      error.rs            # Custom error codes
+      constants.rs        # Seeds, fee BPS, share percentages
+      instructions/
+        mod.rs
+        initialize.rs     # FeeConfig setup
+        transfer_with_fee.rs  # Wrapped transfer + fee collection
+        claim_fees.rs     # Pull-based fee withdrawal
+  tests/
+    fee-splitter.ts       # 17 tests covering all scenarios
+  migrations/
+    deploy.ts
+```
+
+## Building and Testing
+
+```bash
+anchor build
+yarn install
+anchor test
+```
+
+## Test Coverage
+
+- **Initialization**: valid init, double-init rejection, duplicate recipients
+- **Transfer**: standard fee (10,000 -> 9,900 + 100 fee), small amount (50 -> no fee), minimum fee (100 -> 99 + 1), zero amount error, accumulation across transfers
+- **Claims**: R1 claims 50%, R2 claims 30%, R3 claims 20%, nothing-owed rejection, non-recipient rejection, incremental claims after more transfers
+- **Remainder**: total_collected = 7 -> R1 gets 4, R2 gets 2, R3 gets 1 (sum = 7)
+- **Multi-mint**: separate vault + state per mint, independent claims
